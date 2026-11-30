@@ -21,6 +21,7 @@ class OpenshiftVersion(Enum):
     VERSION_4_20 = "4.20"
     VERSION_4_21 = "4.21"
     VERSION_4_22 = "4.22"
+    VERSION_4_23 = "4.23"
     VERSION_5_0 = "5.0"
     VERSION_5_1 = "5.1"
     DEFAULT = VERSION_5_0
