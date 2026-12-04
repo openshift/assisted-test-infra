@@ -463,10 +463,19 @@ class BaseTest:
 
     @pytest.fixture
     @JunitFixtureTestCase()
-    def prepare_infraenv_nodes(self, infraenv_nodes: Nodes, infra_env_configuration: InfraEnvConfig) -> Nodes:
+    def prepare_infraenv_nodes(
+        self, infraenv_nodes: Nodes, infra_env_configuration: InfraEnvConfig, request: FixtureRequest
+    ) -> Nodes:
         try:
             yield infraenv_nodes
         finally:
+            # Safety net: collect agent-side diagnostics before nodes are destroyed when the
+            # test/setup failed (e.g. agents never registered after discovery ISO boot).
+            if self._is_test_failed(request):
+                try:
+                    self._collect_agent_diagnostic_logs(infraenv_nodes)
+                except Exception as diag_err:
+                    log.warning(f"Failed to collect agent diagnostics during teardown: {diag_err}")
             if global_variables.test_teardown:
                 log.info("--- TEARDOWN --- node controller\n")
                 infraenv_nodes.destroy_all_nodes()
@@ -914,6 +923,53 @@ class BaseTest:
                 node.download_file(f"/tmp/{node.name}-journalctl", str(journal_path))
             except (RuntimeError, TimeoutError, SSHException):
                 log.info(f"Could not collect journalctl for {node.name}")
+
+    @staticmethod
+    def _collect_agent_diagnostic_logs(nodes: Nodes) -> None:
+        """Print agent-side diagnostics over SSH to stdout (Prow build log)."""
+        log.info("Collecting agent diagnostic logs to stdout")
+
+        hub_connectivity_cmd = (
+            "ASSISTED_SERVICE_URL=$(sudo systemctl cat agent.service 2>/dev/null | "
+            "tr ' \"' '\\n' | grep -E '^https?://' | head -1); "
+            "echo ASSISTED_SERVICE_URL=${ASSISTED_SERVICE_URL}; "
+            'curl -v "${ASSISTED_SERVICE_URL}/api/assisted-install/v2/infra-envs" 2>&1 || true'
+        )
+        diagnostic_commands = [
+            ("agent_service.log", "sudo journalctl -u agent.service --no-pager"),
+            (
+                "agent_pull_image.log",
+                "sudo journalctl -u agent-pull-image.service --no-pager 2>/dev/null || "
+                "sudo journalctl -u agent.service -g pull --no-pager",
+            ),
+            ("podman_images.txt", "sudo podman images 2>&1"),
+            ("podman_ps.txt", "sudo podman ps -a 2>&1"),
+            ("agent_container_logs.txt", "sudo podman logs assisted-installer-agent 2>&1 || true"),
+            ("policy_json.txt", "cat /etc/containers/policy.json 2>&1"),
+            ("ip_addr.txt", "ip addr 2>&1"),
+            ("ip_route.txt", "ip route 2>&1"),
+            ("hub_connectivity.txt", hub_connectivity_cmd),
+            ("agent_service_unit.txt", "sudo systemctl cat agent.service 2>&1"),
+            ("agent_service_status.txt", "sudo systemctl status agent.service 2>&1 || true"),
+            ("dmesg_tail.txt", "sudo dmesg | tail -200 2>&1"),
+            ("os_release.txt", "cat /etc/os-release 2>&1"),
+        ]
+
+        for node in nodes:
+            node_ip = node.ips[0] if node.ips else "unknown"
+            for filename, command in diagnostic_commands:
+                try:
+                    output = node.run_command(command)
+                    log.info(f"{'='*60}")
+                    log.info(f"=== {filename} from {node.name} ({node_ip}) ===")
+                    log.info(output if output is not None else "")
+                    log.info(f"{'='*60}")
+                except Exception as e:
+                    log.warning("Failed collecting %s from %s: %s", filename, node.name, e)
+                    log.info(f"{'='*60}")
+                    log.info(f"=== {filename} from {node.name} ({node_ip}) ===")
+                    log.info(f"ERROR collecting diagnostics: {e}")
+                    log.info(f"{'='*60}")
 
     @staticmethod
     def update_oc_config(nodes: Nodes, cluster: Cluster) -> None:
