@@ -171,6 +171,10 @@ class BaseKubeAPI(BaseTest):
                 cls._collect_agent_diagnostic_logs(nodes)
             except Exception as diag_err:
                 log.warning(f"Failed to collect diagnostics: {diag_err}")
+            try:
+                cls._collect_host_tls_diagnostic_logs()
+            except Exception as diag_err:
+                log.warning(f"Failed to collect host TLS diagnostics: {diag_err}")
             raise
         node_list = nodes.controller.list_nodes()
         for agent in agents:
