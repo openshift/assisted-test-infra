@@ -147,6 +147,8 @@ server {
     location / {
         proxy_pass https://upstream_${SERVICE_URL//./_};
         proxy_set_header Host ${ROUTE};
+        proxy_ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_ssl_server_name on;
     }
 }
 EOF
