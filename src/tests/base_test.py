@@ -463,10 +463,23 @@ class BaseTest:
 
     @pytest.fixture
     @JunitFixtureTestCase()
-    def prepare_infraenv_nodes(self, infraenv_nodes: Nodes, infra_env_configuration: InfraEnvConfig) -> Nodes:
+    def prepare_infraenv_nodes(
+        self, infraenv_nodes: Nodes, infra_env_configuration: InfraEnvConfig, request: FixtureRequest
+    ) -> Nodes:
         try:
             yield infraenv_nodes
         finally:
+            # Safety net: collect agent-side diagnostics before nodes are destroyed when the
+            # test/setup failed (e.g. agents never registered after discovery ISO boot).
+            if self._is_test_failed(request):
+                try:
+                    self._collect_agent_diagnostic_logs(infraenv_nodes)
+                except Exception as diag_err:
+                    log.warning(f"Failed to collect agent diagnostics during teardown: {diag_err}")
+                try:
+                    self._collect_host_tls_diagnostic_logs()
+                except Exception as diag_err:
+                    log.warning(f"Failed to collect host TLS diagnostics during teardown: {diag_err}")
             if global_variables.test_teardown:
                 log.info("--- TEARDOWN --- node controller\n")
                 infraenv_nodes.destroy_all_nodes()
@@ -914,6 +927,138 @@ class BaseTest:
                 node.download_file(f"/tmp/{node.name}-journalctl", str(journal_path))
             except (RuntimeError, TimeoutError, SSHException):
                 log.info(f"Could not collect journalctl for {node.name}")
+
+    @staticmethod
+    def _log_diagnostic_block(title: str, output: str) -> None:
+        log.info(f"{'='*60}")
+        log.info(f"=== {title} ===")
+        log.info(output if output is not None else "")
+        log.info(f"{'='*60}")
+
+    @staticmethod
+    def _collect_agent_diagnostic_logs(nodes: Nodes) -> None:
+        """Print agent-side diagnostics over SSH to stdout (Prow build log)."""
+        log.info("Collecting agent diagnostic logs to stdout")
+
+        hub_connectivity_cmd = (
+            "ASSISTED_SERVICE_URL=$(sudo systemctl cat agent.service 2>/dev/null | "
+            "tr ' \"' '\\n' | grep -E '^https?://' | head -1); "
+            "echo ASSISTED_SERVICE_URL=${ASSISTED_SERVICE_URL}; "
+            'curl -v "${ASSISTED_SERVICE_URL}/api/assisted-install/v2/infra-envs" 2>&1 || true'
+        )
+        diagnostic_commands = [
+            ("agent_service.log", "sudo journalctl -u agent.service --no-pager"),
+            (
+                "agent_pull_image.log",
+                "sudo journalctl -u agent-pull-image.service --no-pager 2>/dev/null || "
+                "sudo journalctl -u agent.service -g pull --no-pager",
+            ),
+            ("podman_images.txt", "sudo podman images 2>&1"),
+            ("podman_ps.txt", "sudo podman ps -a 2>&1"),
+            ("agent_container_logs.txt", "sudo podman logs assisted-installer-agent 2>&1 || true"),
+            ("policy_json.txt", "cat /etc/containers/policy.json 2>&1"),
+            ("ip_addr.txt", "ip addr 2>&1"),
+            ("ip_route.txt", "ip route 2>&1"),
+            ("hub_connectivity.txt", hub_connectivity_cmd),
+            ("agent_service_unit.txt", "sudo systemctl cat agent.service 2>&1"),
+            ("agent_service_status.txt", "sudo systemctl status agent.service 2>&1 || true"),
+            ("dmesg_tail.txt", "sudo dmesg | tail -200 2>&1"),
+            ("os_release.txt", "cat /etc/os-release 2>&1"),
+        ]
+
+        for node in nodes:
+            node_ip = node.ips[0] if node.ips else "unknown"
+            for filename, command in diagnostic_commands:
+                try:
+                    output = node.run_command(command)
+                    BaseTest._log_diagnostic_block(f"{filename} from {node.name} ({node_ip})", output)
+                except Exception as e:
+                    log.warning("Failed collecting %s from %s: %s", filename, node.name, e)
+                    BaseTest._log_diagnostic_block(
+                        f"{filename} from {node.name} ({node_ip})", f"ERROR collecting diagnostics: {e}"
+                    )
+
+    @staticmethod
+    def _collect_host_tls_diagnostic_logs() -> None:
+        """Collect hub TLS profile / nginx / route TLS evidence on the CI host.
+
+        Runs on the bare-metal host (not via SSH into the discovery ISO) so the
+        Prow build log captures whether OCP 5.1 Modern/TLS1.3 breaks the nginx
+        HTTP→HTTPS proxy used by the agent (MGMT-25767).
+        """
+        log.info("Collecting host-side TLS/nginx diagnostics for MGMT-25767")
+        assisted_ns = os.environ.get("NAMESPACE", "assisted-installer")
+        # Resolve route once; reuse across TLS probes.
+        route_cmd = (
+            f"oc get route assisted-service -n {assisted_ns} -o jsonpath='{{.spec.host}}' 2>/dev/null || "
+            f"kubectl get route assisted-service -n {assisted_ns} -o jsonpath='{{.spec.host}}' 2>/dev/null"
+        )
+        diagnostic_commands = [
+            (
+                "tls_profile_status",
+                "oc get ingresscontroller default -n openshift-ingress-operator "
+                "-o jsonpath='{.status.tlsProfile}' 2>&1; echo",
+            ),
+            (
+                "tls_profile_spec",
+                "oc get ingresscontroller default -n openshift-ingress-operator "
+                "-o jsonpath='{.spec.tlsSecurityProfile}' 2>&1; echo",
+            ),
+            (
+                "nginx_version",
+                "podman exec load_balancer nginx -V 2>&1 || docker exec load_balancer nginx -V 2>&1 || "
+                "nginx -V 2>&1 || true",
+            ),
+            (
+                "openssl_version",
+                "podman exec load_balancer openssl version 2>&1 || "
+                "docker exec load_balancer openssl version 2>&1 || openssl version 2>&1 || true",
+            ),
+            (
+                "openssl_tls13_ciphers",
+                "podman exec load_balancer openssl ciphers -v -tls1_3 2>&1 | head -10 || "
+                "docker exec load_balancer openssl ciphers -v -tls1_3 2>&1 | head -10 || "
+                "openssl ciphers -v -tls1_3 2>&1 | head -10 || true",
+            ),
+            (
+                "nginx_proxy_config",
+                "cat ${HOME}/.test-infra/etc/nginx/conf.d/http_localhost.conf 2>&1 || true",
+            ),
+            ("assisted_service_route", f"{route_cmd}; echo"),
+            (
+                "route_tls12_test",
+                f"ROUTE=$({route_cmd}); "
+                'echo "ROUTE=${ROUTE}"; '
+                'curl -vk --tls-max 1.2 --connect-timeout 10 --max-time 30 '
+                '"https://${ROUTE}/api/assisted-install/v2/infra-envs" 2>&1 || true',
+            ),
+            (
+                "route_tls13_test",
+                f"ROUTE=$({route_cmd}); "
+                'echo "ROUTE=${ROUTE}"; '
+                'curl -vk --tlsv1.3 --connect-timeout 10 --max-time 30 '
+                '"https://${ROUTE}/api/assisted-install/v2/infra-envs" 2>&1 || true',
+            ),
+            (
+                "nginx_proxy_test",
+                "HOST_IP=$(hostname -I | awk '{print $1}'); "
+                "PORT=${OCP_SERVICE_PORT:-7000}; "
+                'echo "proxy_url=http://${HOST_IP}:${PORT}/api/assisted-install/v2/infra-envs"; '
+                'curl -v --connect-timeout 10 --max-time 30 '
+                '"http://${HOST_IP}:${PORT}/api/assisted-install/v2/infra-envs" 2>&1 || true',
+            ),
+        ]
+
+        for name, command in diagnostic_commands:
+            try:
+                out, err, code = utils.run_command(command, shell=True, raise_errors=False)
+                output = "\n".join(part for part in (out, err) if part)
+                if not output:
+                    output = f"(no output, exit_code={code})"
+                BaseTest._log_diagnostic_block(f"{name} (host)", output)
+            except Exception as e:
+                log.warning("Failed collecting host diagnostic %s: %s", name, e)
+                BaseTest._log_diagnostic_block(f"{name} (host)", f"ERROR collecting diagnostics: {e}")
 
     @staticmethod
     def update_oc_config(nodes: Nodes, cluster: Cluster) -> None:
