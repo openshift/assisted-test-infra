@@ -519,3 +519,4 @@ etcd/quorum and control‑plane services stabilize after installation.
 Creates a ZTP‑managed spoke with five control‑plane agents. This further
 stresses control‑plane scaling under operator management and validates that
 steady‑state cluster health is maintained after installation.
+
