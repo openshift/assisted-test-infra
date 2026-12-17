@@ -1,5 +1,7 @@
 FROM quay.io/assisted-installer-ops/base-python:3.12
 
+# test: verify postsubmit image build
+
 # A directory in the path with write permission even for non-root users
 ENV TOOLS=/tools/
 ENV PATH="$TOOLS:$PATH"
